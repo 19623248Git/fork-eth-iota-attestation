@@ -1,0 +1,51 @@
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+      - name: Probe ports on the target machine
+        env:
+          TARGET: 100.97.131.26
+        run: |
+          set -u
+          echo "Runner on the tailnet:"
+          tailscale status --json | jq -c '.Self | {HostName, TailscaleIPs, Tags}'
+          echo
+          failed=0
+          # open = connected, filtered = no answer (dropped), refused = nothing listening
+          probe() {
+            local port=$1 want=$2 got rc
+            if timeout 6 bash -c "exec 3<>/dev/tcp/$TARGET/$port" 2>/dev/null; then
+              got=open
+            else
+              rc=$?
+              if [ "$rc" -eq 124 ]; then got=filtered; else got=refused; fi
+            fi
+            local ok=MISMATCH
+            case "$want" in
+              open) [ "$got" = open ] && ok=OK ;;
+              filtered) [ "$got" = filtered ] && ok=OK ;;
+              not-open) [ "$got" != open ] && ok=OK ;;
+            esac
+            printf '%-6s %-28s expected %-9s got %-9s %s\n' "$port" "$3" "$want" "$got" "$ok"
+            [ "$ok" = OK ] || failed=1
+          }
+          probe 4873  "Verdaccio (allowed)"         open
+          probe 18080 "oracle (allowed)"            open
+          probe 8080  "other app on all interfaces" filtered
+          probe 22    "SSH"                         not-open
+          probe 5173  "dashboard (loopback only)"   not-open
+          probe 8545  "Geth RPC (loopback only)"    not-open
+          probe 9000  "RustFS (loopback only)"      not-open
+          exit "$failed"
